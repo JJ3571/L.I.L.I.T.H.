@@ -127,31 +127,3 @@ class CraftyAutomationDB:
             f'SELECT username FROM "{_CA}".minecraft_whitelist_names ORDER BY LOWER(username)'
         )
         return [r["username"] for r in rows]
-
-    async def get_server_whitelist_ready(self, server_id: str) -> bool:
-        row = await self._pool.fetchrow(
-            f'''
-            SELECT whitelist_enabled_confirmed FROM "{_CA}".server_whitelist_ready WHERE server_id = $1
-            ''',
-            server_id,
-        )
-        return bool(row["whitelist_enabled_confirmed"]) if row else False
-
-    async def set_server_whitelist_ready(self, server_id: str, confirmed: bool) -> None:
-        await self._pool.execute(
-            f'''
-            INSERT INTO "{_CA}".server_whitelist_ready (server_id, whitelist_enabled_confirmed, updated_at)
-            VALUES ($1, $2, CURRENT_TIMESTAMP)
-            ON CONFLICT (server_id) DO UPDATE SET
-                whitelist_enabled_confirmed = EXCLUDED.whitelist_enabled_confirmed,
-                updated_at = CURRENT_TIMESTAMP
-            ''',
-            server_id,
-            1 if confirmed else 0,
-        )
-
-    async def clear_server_whitelist_ready(self, server_id: str) -> bool:
-        tag = await self._pool.execute(
-            f'DELETE FROM "{_CA}".server_whitelist_ready WHERE server_id = $1', server_id
-        )
-        return tag != "DELETE 0"
