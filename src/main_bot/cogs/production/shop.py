@@ -1,17 +1,20 @@
 """Clan Shop.
 
 Pardon, Repel Water, and name colors are powerups: they sit in inventory and
-turn on later. Just One More and art requests are General items: they happen
-at checkout.
+turn on later. Just One More, art requests, and Redirect Waterboards are General
+items: they happen at checkout.
 
 Postgres tables stay in the ``powerups`` schema. That schema stores powerup
-charges, active effects, and art requests.
+charges, active effects, art requests, and waterboard redirects.
 """
 
+import re
+
+import asyncpg
 import nextcord
 from nextcord.ext import commands, tasks
 import time
-from datetime import datetime
+from datetime import datetime, time as clock_time, timezone
 import pytz
 
 from main_bot.boot_log import boot_print
@@ -33,6 +36,21 @@ REPEL_WATER_PRICE = 750
 REPEL_WATER_DURATION_SECONDS = 15 * 60
 REPEL_WATER_CHALLENGE_DURATION_SECONDS = 8
 REPEL_WATER_TYPE = "repel_water"
+
+# Redirect Waterboards. The buyer takes every waterboard aimed at someone else.
+# Charged per day, and only once that person accepts the offer.
+REDIRECT_WATERBOARDS_TYPE = "redirect_waterboards"
+REDIRECT_PRICE_PER_DAY = 1000
+REDIRECT_MAX_DAYS = 30
+REDIRECT_DAY_SECONDS = 24 * 60 * 60
+REDIRECT_OFFER_TTL_SECONDS = 24 * 60 * 60
+REDIRECT_TERMS_MAX_LENGTH = 1000
+REDIRECT_UPKEEP_SECONDS = 30
+_REDIRECT_ID_FOOTER = re.compile(r"Redirect ID: (\d+)")
+
+# Fixed clock time so a restart or deploy does not post an extra reminder.
+# Nextcord loops only accept fixed offsets: 19:00 UTC is noon PDT, 11 AM PST.
+ART_REQUEST_REMINDER_TIME = clock_time(hour=19, tzinfo=timezone.utc)
 
 _REPEL_MINUTES = REPEL_WATER_DURATION_SECONDS // 60
 _PARDON_HOURS = EXECUTIVE_PARDON_DURATION_HOURS
@@ -118,6 +136,17 @@ SHOP_ITEMS = {
         "storable": False,
         "category": CATEGORY_GENERAL,
     },
+    REDIRECT_WATERBOARDS_TYPE: {
+        "name": "Redirect Waterboards",
+        "description": "Take every waterboard for someone else. They must agree to the terms you send.",
+        "price": REDIRECT_PRICE_PER_DAY,
+        "duration_hours": 0,
+        "effect_type": "redirect_waterboards",
+        "storable": False,
+        "category": CATEGORY_GENERAL,
+        "price_unit": "day",
+        "checkout_note": "You pick who, the terms, and how many days. You're only charged if they accept.",
+    },
 }
 
 
@@ -144,20 +173,84 @@ def user_is_art_request_artist(user_id: int) -> bool:
     return user_id == art_request_artist_id()
 
 
+def redirect_cost(days: int) -> int:
+    return REDIRECT_PRICE_PER_DAY * days
+
+
+def parse_redirect_days(raw: str) -> int | None:
+    """Whole days from the offer form, or None when outside 1..REDIRECT_MAX_DAYS."""
+    text = (raw or "").strip()
+    if not text.isdigit():
+        return None
+    days = int(text)
+    if days < 1 or days > REDIRECT_MAX_DAYS:
+        return None
+    return days
+
+
+def _day_word(days: int) -> str:
+    return "day" if days == 1 else "days"
+
+
+def redirect_id_from_message(message) -> int | None:
+    """Read the redirect id stored in an offer embed footer."""
+    embeds = getattr(message, "embeds", None) or []
+    if not embeds:
+        return None
+    footer = getattr(embeds[0], "footer", None)
+    text = getattr(footer, "text", None) if footer else None
+    if not text:
+        return None
+    match = _REDIRECT_ID_FOOTER.search(text)
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
+def redirect_offer_embed(redirect_id: int, buyer_mention: str, days: int, terms: str) -> nextcord.Embed:
+    embed = nextcord.Embed(
+        title="Redirect Waterboards offer",
+        description=(
+            f"{buyer_mention} wants to take **every waterboard aimed at you** "
+            f"for **{days} {_day_word(days)}**.\n\n"
+            "While it runs, anyone who waterboards you sends the water to them instead. "
+            "In exchange, they're asking for the terms below.\n\n"
+            f"The clock starts when you accept and runs for {days * 24} hours. "
+            "You aren't charged anything either way."
+        ),
+        color=nextcord.Color.blue(),
+    )
+    embed.add_field(name="Their terms", value=terms[:REDIRECT_TERMS_MAX_LENGTH], inline=False)
+    embed.set_footer(text=f"Redirect ID: {redirect_id}")
+    return embed
+
+
 class ShopCog(commands.Cog, CogLogMixin):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.check_expired_powerups.start()
         self.cleanup_old_purchase_records.start()
-
-    async def cog_load(self):
-        await self.create_tables()
+        self.redirect_upkeep.start()
+        # Nextcord never calls cog_load, so every loop starts here.
         self.daily_art_request_reminder.start()
-        
+
     def cog_unload(self):
         """Stop background tasks when cog unloads"""
+        self.check_expired_powerups.cancel()
         self.cleanup_old_purchase_records.cancel()
         self.daily_art_request_reminder.cancel()
+        self.redirect_upkeep.cancel()
+        for view in getattr(self, "_persistent_views", []):
+            self.bot.remove_view(view)
+
+    def register_persistent_views(self) -> None:
+        """Keep Redirect Waterboards offer buttons working across restarts.
+
+        The redirect id is read from the offer embed footer, so one view serves every DM.
+        """
+        self._persistent_views = [RedirectOfferView(self)]
+        for view in self._persistent_views:
+            self.bot.add_view(view)
 
     async def create_tables(self):
         return
@@ -322,6 +415,478 @@ class ShopCog(commands.Cog, CogLogMixin):
                 request_id,
             )
             return tuple(row) if row else None
+
+    # --- Redirect Waterboards ---
+    async def get_open_redirect(self, protected_user_id: int, now: float | None = None):
+        """A live pending offer or running contract that covers this person."""
+        now = time.time() if now is None else now
+        async with self.bot.pg_pool.acquire() as db:
+            return await db.fetchrow(
+                f'''
+                SELECT * FROM "{_PU}".waterboard_redirects
+                WHERE protected_user_id = $1
+                  AND (
+                    (status = 'pending' AND created_at > $2)
+                    OR (status = 'active' AND ends_at > $3)
+                  )
+                ''',
+                protected_user_id,
+                now - REDIRECT_OFFER_TTL_SECONDS,
+                now,
+            )
+
+    async def get_active_redirect(self, protected_user_id: int, now: float | None = None):
+        """The accepted contract that is redirecting this person's waterboards right now."""
+        now = time.time() if now is None else now
+        async with self.bot.pg_pool.acquire() as db:
+            return await db.fetchrow(
+                f'''
+                SELECT * FROM "{_PU}".waterboard_redirects
+                WHERE protected_user_id = $1 AND status = 'active' AND ends_at > $2
+                ''',
+                protected_user_id,
+                now,
+            )
+
+    async def expire_stale_redirects(self, now: float | None = None) -> tuple[list, list]:
+        """Close unanswered offers and finished contracts. Returns ``(offers, contracts)``."""
+        now = time.time() if now is None else now
+        async with self.bot.pg_pool.acquire() as db:
+            offers = await db.fetch(
+                f'''
+                UPDATE "{_PU}".waterboard_redirects SET status = 'expired'
+                WHERE status = 'pending' AND created_at <= $1
+                RETURNING *
+                ''',
+                now - REDIRECT_OFFER_TTL_SECONDS,
+            )
+            contracts = await db.fetch(
+                f'''
+                UPDATE "{_PU}".waterboard_redirects SET status = 'expired'
+                WHERE status = 'active' AND ends_at <= $1
+                RETURNING *
+                ''',
+                now,
+            )
+        return list(offers), list(contracts)
+
+    async def create_redirect_offer(
+        self,
+        buyer_user_id: int,
+        protected_user_id: int,
+        terms: str,
+        days: int,
+        now: float | None = None,
+    ) -> int | None:
+        """Insert a pending offer. None when that person already has an open one."""
+        await self.run_redirect_upkeep(now)
+        now = time.time() if now is None else now
+        try:
+            async with self.bot.pg_pool.acquire() as db:
+                return await db.fetchval(
+                    f'''
+                    INSERT INTO "{_PU}".waterboard_redirects
+                        (buyer_user_id, protected_user_id, terms, days, cost, created_at)
+                    VALUES ($1, $2, $3, $4, $5, $6)
+                    RETURNING redirect_id
+                    ''',
+                    buyer_user_id,
+                    protected_user_id,
+                    terms,
+                    days,
+                    redirect_cost(days),
+                    now,
+                )
+        except asyncpg.UniqueViolationError:
+            return None
+
+    async def mark_redirect_failed(self, redirect_id: int) -> None:
+        async with self.bot.pg_pool.acquire() as db:
+            await db.execute(
+                f'''
+                UPDATE "{_PU}".waterboard_redirects SET status = 'failed'
+                WHERE redirect_id = $1 AND status = 'pending'
+                ''',
+                redirect_id,
+            )
+
+    async def accept_redirect(
+        self, redirect_id: int, protected_user_id: int, now: float | None = None
+    ):
+        """Charge the buyer and start the clock.
+
+        Returns ``(outcome, row)``. Outcome is ``accepted``, ``unpaid``, ``expired``,
+        ``closed``, ``not_yours``, or ``missing``. Only ``accepted`` moves coins.
+        """
+        now = time.time() if now is None else now
+        economy_cog = self.bot.get_cog("Economy")
+        async with self.bot.pg_pool.acquire() as db:
+            async with db.transaction():
+                row = await db.fetchrow(
+                    f'SELECT * FROM "{_PU}".waterboard_redirects WHERE redirect_id = $1 FOR UPDATE',
+                    redirect_id,
+                )
+                if row is None:
+                    return "missing", None
+                if row["protected_user_id"] != protected_user_id:
+                    return "not_yours", row
+                if row["status"] != "pending":
+                    return "closed", row
+                if row["created_at"] <= now - REDIRECT_OFFER_TTL_SECONDS:
+                    row = await db.fetchrow(
+                        f'''
+                        UPDATE "{_PU}".waterboard_redirects SET status = 'expired'
+                        WHERE redirect_id = $1 RETURNING *
+                        ''',
+                        redirect_id,
+                    )
+                    return "expired", row
+
+                paid = economy_cog is not None and await economy_cog.deduct_user_balance(
+                    row["buyer_user_id"], row["cost"]
+                )
+                if not paid:
+                    row = await db.fetchrow(
+                        f'''
+                        UPDATE "{_PU}".waterboard_redirects SET status = 'failed'
+                        WHERE redirect_id = $1 RETURNING *
+                        ''',
+                        redirect_id,
+                    )
+                    return "unpaid", row
+
+                row = await db.fetchrow(
+                    f'''
+                    UPDATE "{_PU}".waterboard_redirects
+                    SET status = 'active', accepted_at = $2, ends_at = $3
+                    WHERE redirect_id = $1 RETURNING *
+                    ''',
+                    redirect_id,
+                    now,
+                    now + row["days"] * REDIRECT_DAY_SECONDS,
+                )
+                return "accepted", row
+
+    async def deny_redirect(self, redirect_id: int, protected_user_id: int):
+        """Returns ``(outcome, row)``: ``denied``, ``closed``, ``not_yours``, or ``missing``."""
+        async with self.bot.pg_pool.acquire() as db:
+            async with db.transaction():
+                row = await db.fetchrow(
+                    f'SELECT * FROM "{_PU}".waterboard_redirects WHERE redirect_id = $1 FOR UPDATE',
+                    redirect_id,
+                )
+                if row is None:
+                    return "missing", None
+                if row["protected_user_id"] != protected_user_id:
+                    return "not_yours", row
+                if row["status"] != "pending":
+                    return "closed", row
+                row = await db.fetchrow(
+                    f'''
+                    UPDATE "{_PU}".waterboard_redirects SET status = 'denied'
+                    WHERE redirect_id = $1 RETURNING *
+                    ''',
+                    redirect_id,
+                )
+                return "denied", row
+
+    async def queue_redirected_waterboard(
+        self,
+        redirect,
+        attacker_user_id: int,
+        *,
+        allow_retaliate: bool = True,
+        now: float | None = None,
+    ) -> int:
+        now = time.time() if now is None else now
+        async with self.bot.pg_pool.acquire() as db:
+            return await db.fetchval(
+                f'''
+                INSERT INTO "{_PU}".waterboard_redirect_queue
+                    (redirect_id, buyer_user_id, protected_user_id, attacker_user_id,
+                     allow_retaliate, created_at)
+                VALUES ($1, $2, $3, $4, $5, $6)
+                RETURNING queue_id
+                ''',
+                redirect["redirect_id"],
+                redirect["buyer_user_id"],
+                redirect["protected_user_id"],
+                attacker_user_id,
+                allow_retaliate,
+                now,
+            )
+
+    async def queued_redirect_buyers(self) -> list[int]:
+        async with self.bot.pg_pool.acquire() as db:
+            rows = await db.fetch(
+                f'''
+                SELECT DISTINCT buyer_user_id FROM "{_PU}".waterboard_redirect_queue
+                WHERE status = 'queued'
+                '''
+            )
+        return [int(r["buyer_user_id"]) for r in rows]
+
+    async def count_queued_waterboards(self, buyer_user_id: int) -> int:
+        async with self.bot.pg_pool.acquire() as db:
+            n = await db.fetchval(
+                f'''
+                SELECT COUNT(*) FROM "{_PU}".waterboard_redirect_queue
+                WHERE buyer_user_id = $1 AND status = 'queued'
+                ''',
+                buyer_user_id,
+            )
+        return int(n or 0)
+
+    async def claim_next_queued_waterboard(self, buyer_user_id: int):
+        """Oldest queued waterboard for this buyer, marked ``delivering``."""
+        async with self.bot.pg_pool.acquire() as db:
+            return await db.fetchrow(
+                f'''
+                UPDATE "{_PU}".waterboard_redirect_queue SET status = 'delivering'
+                WHERE queue_id = (
+                    SELECT queue_id FROM "{_PU}".waterboard_redirect_queue
+                    WHERE buyer_user_id = $1 AND status = 'queued'
+                    ORDER BY created_at ASC, queue_id ASC
+                    LIMIT 1
+                    FOR UPDATE SKIP LOCKED
+                )
+                RETURNING *
+                ''',
+                buyer_user_id,
+            )
+
+    async def finish_queued_waterboard(self, queue_id: int, *, delivered: bool) -> None:
+        async with self.bot.pg_pool.acquire() as db:
+            await db.execute(
+                f'''
+                UPDATE "{_PU}".waterboard_redirect_queue SET status = $2
+                WHERE queue_id = $1
+                ''',
+                queue_id,
+                "delivered" if delivered else "queued",
+            )
+
+    async def requeue_interrupted_waterboards(self) -> None:
+        """A restart mid-delivery leaves rows ``delivering``. Put them back in line."""
+        async with self.bot.pg_pool.acquire() as db:
+            await db.execute(
+                f'''
+                UPDATE "{_PU}".waterboard_redirect_queue SET status = 'queued'
+                WHERE status = 'delivering'
+                '''
+            )
+
+    async def _dm_user(self, user_id: int, embed: nextcord.Embed) -> bool:
+        user = self.bot.get_user(user_id)
+        try:
+            if user is None:
+                user = await self.bot.fetch_user(user_id)
+            await user.send(embed=embed)
+            return True
+        except (nextcord.Forbidden, nextcord.HTTPException, nextcord.NotFound) as e:
+            self.cog_print(f"Could not DM {user_id}: {e}")
+            return False
+
+    async def run_redirect_upkeep(self, now: float | None = None) -> None:
+        offers, contracts = await self.expire_stale_redirects(now)
+        for row in offers:
+            await self._dm_user(
+                row["buyer_user_id"],
+                nextcord.Embed(
+                    title="Redirect offer expired",
+                    description=(
+                        f"<@{row['protected_user_id']}> didn't answer your Redirect Waterboards "
+                        "offer within 24 hours. You were not charged."
+                    ),
+                    color=nextcord.Color.orange(),
+                ),
+            )
+        for row in contracts:
+            ended = nextcord.Embed(
+                title="Redirect Waterboards ended",
+                description=(
+                    f"<@{row['buyer_user_id']}> is no longer taking "
+                    f"<@{row['protected_user_id']}>'s waterboards. "
+                    "Any that already landed during the deal will still be delivered."
+                ),
+                color=nextcord.Color.blue(),
+            )
+            await self._dm_user(row["buyer_user_id"], ended)
+            await self._dm_user(row["protected_user_id"], ended)
+
+    async def redirect_target_problem(self, buyer_user_id: int, target) -> str | None:
+        """Why this person can't be offered a redirect, or None when they can."""
+        if target is None:
+            return "Pick someone first."
+        if target.id == buyer_user_id:
+            return "You can't take your own waterboards."
+        if getattr(target, "bot", False):
+            return "Bots don't get waterboarded."
+        if await self.get_open_redirect(target.id) is not None:
+            return f"{target.mention} already has a redirect offer waiting or one running."
+        return None
+
+    async def send_redirect_offer(
+        self, interaction: nextcord.Interaction, target, terms: str, raw_days: str
+    ) -> None:
+        """Modal submit: validate, save the offer, and DM it. No coins move here."""
+        days = parse_redirect_days(raw_days)
+        if days is None:
+            await interaction.followup.send(
+                f"Days must be a whole number from 1 to {REDIRECT_MAX_DAYS}.", ephemeral=True
+            )
+            return
+        terms = (terms or "").strip()
+        if not terms:
+            await interaction.followup.send("Write what they'll do in exchange.", ephemeral=True)
+            return
+
+        problem = await self.redirect_target_problem(interaction.user.id, target)
+        if problem:
+            await interaction.followup.send(problem, ephemeral=True)
+            return
+
+        economy_cog = self.bot.get_cog("Economy")
+        if economy_cog is None:
+            await interaction.followup.send("Economy system is unavailable.", ephemeral=True)
+            return
+        cost = redirect_cost(days)
+        balance = await economy_cog.get_user_balance(interaction.user.id)
+        if balance is None or balance < cost:
+            await interaction.followup.send(
+                f"{days} {_day_word(days)} costs {cost} coins. You have {balance or 0}.",
+                ephemeral=True,
+            )
+            return
+
+        redirect_id = await self.create_redirect_offer(interaction.user.id, target.id, terms, days)
+        if redirect_id is None:
+            await interaction.followup.send(
+                f"{target.mention} already has a redirect offer waiting or one running.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            await target.send(
+                embed=redirect_offer_embed(redirect_id, interaction.user.mention, days, terms),
+                view=RedirectOfferView(self),
+            )
+        except (nextcord.Forbidden, nextcord.HTTPException) as e:
+            self.cog_print(f"Redirect offer {redirect_id} DM failed: {e}")
+            await self.mark_redirect_failed(redirect_id)
+            await interaction.followup.send(
+                f"I couldn't DM {target.mention}. Their DMs may be closed. You were not charged.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.followup.send(
+            embed=nextcord.Embed(
+                title="Offer sent",
+                description=(
+                    f"{target.mention} has 24 hours to accept. If they do, you'll be charged "
+                    f"{cost} coins and take their waterboards for {days} {_day_word(days)}. "
+                    "If they deny, you pay nothing."
+                ),
+                color=nextcord.Color.green(),
+            ),
+            ephemeral=True,
+        )
+
+    async def answer_redirect_offer(self, interaction: nextcord.Interaction, *, accept: bool) -> None:
+        redirect_id = redirect_id_from_message(interaction.message)
+        if redirect_id is None:
+            await interaction.response.send_message("I couldn't tell which offer this is.", ephemeral=True)
+            return
+        await interaction.response.defer()
+
+        if accept:
+            outcome, row = await self.accept_redirect(redirect_id, interaction.user.id)
+        else:
+            outcome, row = await self.deny_redirect(redirect_id, interaction.user.id)
+
+        if outcome == "not_yours":
+            await interaction.followup.send("This offer isn't for you.", ephemeral=True)
+            return
+        if outcome in ("missing", "closed"):
+            await interaction.followup.send("This offer is no longer open.", ephemeral=True)
+            try:
+                await interaction.edit_original_message(view=None)
+            except nextcord.HTTPException:
+                pass
+            return
+
+        buyer_id = row["buyer_user_id"]
+        protected_id = row["protected_user_id"]
+        days = row["days"]
+        cost = row["cost"]
+        if outcome == "accepted":
+            ends = int(row["ends_at"])
+            status = f"Accepted. <@{buyer_id}> takes your waterboards until <t:{ends}:F>."
+            color = nextcord.Color.green()
+            buyer_embed = nextcord.Embed(
+                title="Redirect accepted",
+                description=(
+                    f"<@{protected_id}> accepted. You paid {cost} coins and now take every "
+                    f"waterboard aimed at them for {days} {_day_word(days)}, until <t:{ends}:F>. "
+                    "If you're not in voice when one lands, it waits for you."
+                ),
+                color=color,
+            )
+            buyer_embed.add_field(name="Your terms", value=row["terms"][:REDIRECT_TERMS_MAX_LENGTH], inline=False)
+        elif outcome == "denied":
+            status = f"Denied. <@{buyer_id}> was not charged."
+            color = nextcord.Color.red()
+            buyer_embed = nextcord.Embed(
+                title="Redirect denied",
+                description=f"<@{protected_id}> turned down your Redirect Waterboards offer. You were not charged.",
+                color=color,
+            )
+        elif outcome == "expired":
+            status = "This offer expired before you answered. Nobody was charged."
+            color = nextcord.Color.orange()
+            buyer_embed = nextcord.Embed(
+                title="Redirect offer expired",
+                description=(
+                    f"<@{protected_id}> tried to accept after the 24 hours ran out. "
+                    "You were not charged."
+                ),
+                color=color,
+            )
+        else:
+            status = f"<@{buyer_id}> no longer has {cost} coins, so the offer was cancelled. Nobody was charged."
+            color = nextcord.Color.orange()
+            buyer_embed = nextcord.Embed(
+                title="Redirect cancelled",
+                description=(
+                    f"<@{protected_id}> accepted, but you no longer had {cost} coins. "
+                    "The offer was cancelled and you were not charged."
+                ),
+                color=color,
+            )
+
+        embeds = getattr(interaction.message, "embeds", None) or []
+        offer = embeds[0] if embeds else nextcord.Embed(title="Redirect Waterboards offer")
+        offer.color = color
+        offer.add_field(name="Status", value=status, inline=False)
+        try:
+            await interaction.edit_original_message(embed=offer, view=None)
+        except nextcord.HTTPException as e:
+            self.cog_print(f"Could not update redirect offer {redirect_id}: {e}")
+        await self._dm_user(buyer_id, buyer_embed)
+
+    @tasks.loop(seconds=REDIRECT_UPKEEP_SECONDS)
+    async def redirect_upkeep(self):
+        try:
+            await self.run_redirect_upkeep()
+        except Exception as e:
+            self.cog_print(f"Redirect upkeep failed: {e}")
+
+    @redirect_upkeep.before_loop
+    async def before_redirect_upkeep(self):
+        await self.bot.wait_until_ready()
+        self.register_persistent_views()
 
     async def get_powerup_end_time(self, user_id: int, powerup_type: str) -> int | None:
         async with self.bot.pg_pool.acquire() as db:
@@ -733,7 +1298,7 @@ class ShopCog(commands.Cog, CogLogMixin):
     async def before_cleanup_old_purchase_records(self):
         await self.bot.wait_until_ready()
 
-    @tasks.loop(hours=24)  # Run once per day
+    @tasks.loop(time=ART_REQUEST_REMINDER_TIME)
     async def daily_art_request_reminder(self):
         """Send daily reminder to the art-request artist about pending requests."""
         artist_id = art_request_artist_id()
@@ -807,7 +1372,8 @@ def coin_price(amount: int) -> str:
 
 def item_option_label(info: dict) -> str:
     tag = SHOP_CATEGORIES[info["category"]]["tag"]
-    return f"[{tag}] {info['name']}  - {coin_price(info['price'])}"
+    unit = f"/{info['price_unit']}" if info.get("price_unit") else ""
+    return f"[{tag}] {info['name']}  - {coin_price(info['price'])}{unit}"
 
 
 def shop_catalog_embed(
@@ -823,7 +1389,7 @@ def shop_catalog_embed(
     elif info:
         embed.description = f"**Selected:** {item_option_label(info)}\n{info['description']}"
         if not info.get("storable", True):
-            embed.description += "\n\nThis happens as soon as you buy it."
+            embed.description += "\n\n" + info.get("checkout_note", "This happens as soon as you buy it.")
         elif quantity > 1:
             total_cost = info["price"] * quantity
             embed.add_field(
@@ -1086,6 +1652,24 @@ class PurchaseButton(nextcord.ui.Button):
                     color=nextcord.Color.purple()
                 )
                 await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+                self.view.stop()
+                return
+            elif selected_item_id == REDIRECT_WATERBOARDS_TYPE:
+                embed = nextcord.Embed(
+                    title="Redirect Waterboards",
+                    description=(
+                        "Pick whose waterboards you'll take. Next you'll write what they do in "
+                        f"exchange and choose 1 to {REDIRECT_MAX_DAYS} days.\n\n"
+                        f"**Cost:** {coin_price(REDIRECT_PRICE_PER_DAY)} per day, charged only "
+                        "if they accept."
+                    ),
+                    color=nextcord.Color.blue(),
+                )
+                await interaction.followup.send(
+                    embed=embed,
+                    view=RedirectTargetView(self.powerup_cog_instance),
+                    ephemeral=True,
+                )
                 self.view.stop()
                 return
             else:
@@ -1382,6 +1966,73 @@ class ArtRequestTriggerView(nextcord.ui.View):
     @nextcord.ui.button(label="📝 Submit Art Request", style=nextcord.ButtonStyle.primary)
     async def submit_request(self, button: nextcord.ui.Button, interaction: nextcord.Interaction):
         await interaction.response.send_modal(self.modal)
+
+class RedirectTargetSelect(nextcord.ui.UserSelect):
+    def __init__(self, cog: ShopCog):
+        super().__init__(placeholder="Whose waterboards will you take?", min_values=1, max_values=1)
+        self.cog = cog
+
+    async def callback(self, interaction: nextcord.Interaction):
+        picked = self.values.members or self.values.users
+        target = picked[0] if picked else None
+        problem = await self.cog.redirect_target_problem(interaction.user.id, target)
+        if problem:
+            await interaction.response.send_message(problem, ephemeral=True)
+            return
+        await interaction.response.send_modal(RedirectTermsModal(self.cog, target))
+
+
+class RedirectTargetView(nextcord.ui.View):
+    def __init__(self, cog: ShopCog):
+        super().__init__(timeout=300)
+        self.add_item(RedirectTargetSelect(cog))
+
+
+class RedirectTermsModal(nextcord.ui.Modal):
+    def __init__(self, cog: ShopCog, target):
+        super().__init__("Redirect Waterboards", timeout=300)
+        self.cog = cog
+        self.target = target
+
+        self.terms = nextcord.ui.TextInput(
+            label="What do they do in exchange?",
+            placeholder="The terms they'll see before accepting...",
+            style=nextcord.TextInputStyle.paragraph,
+            max_length=REDIRECT_TERMS_MAX_LENGTH,
+            required=True,
+        )
+        self.days = nextcord.ui.TextInput(
+            label=f"How many days? (1-{REDIRECT_MAX_DAYS})",
+            placeholder="1",
+            style=nextcord.TextInputStyle.short,
+            min_length=1,
+            max_length=2,
+            required=True,
+        )
+        self.add_item(self.terms)
+        self.add_item(self.days)
+
+    async def callback(self, interaction: nextcord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        await self.cog.send_redirect_offer(interaction, self.target, self.terms.value, self.days.value)
+
+
+# Offer buttons stay valid after a restart: timeout is None, custom_ids are
+# stable, and ShopCog.register_persistent_views() registers one view for every DM.
+# The redirect id lives in the embed footer, not on the view instance.
+class RedirectOfferView(nextcord.ui.View):
+    def __init__(self, cog: ShopCog):
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @nextcord.ui.button(label="Accept", style=nextcord.ButtonStyle.green, custom_id="redirect_waterboards_accept")
+    async def accept_offer(self, button: nextcord.ui.Button, interaction: nextcord.Interaction):
+        await self.cog.answer_redirect_offer(interaction, accept=True)
+
+    @nextcord.ui.button(label="Deny", style=nextcord.ButtonStyle.red, custom_id="redirect_waterboards_deny")
+    async def deny_offer(self, button: nextcord.ui.Button, interaction: nextcord.Interaction):
+        await self.cog.answer_redirect_offer(interaction, accept=False)
+
 
 class ArtRequestModal(nextcord.ui.Modal):
     def __init__(self, powerup_cog_instance: ShopCog, economy_cog, powerup_info: dict, total_cost: int):
