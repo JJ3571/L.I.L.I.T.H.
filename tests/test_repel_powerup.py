@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -9,6 +10,7 @@ import pytest_asyncio
 from nextcord.ext import commands
 
 from main_bot.cogs.production.shop import (
+    ART_REQUEST_REMINDER_TIME,
     CATEGORY_POWERUPS,
     CATEGORY_GENERAL,
     EXECUTIVE_PARDON_DURATION_HOURS,
@@ -78,7 +80,7 @@ def test_clan_shop_keeps_powerups_separate_from_purchases() -> None:
     assert set(POWERUP_TYPES) == {
         "executive_pardon",
         REPEL_WATER_TYPE,
-        "name_color_red",
+        "name_color_pink",
         "name_color_blue",
     }
     for info in POWERUP_TYPES.values():
@@ -111,9 +113,20 @@ async def test_shop_purchase_view_opens_on_powerups() -> None:
         "[Powerup] Blue @ Color  - 🪙 1000",
         "[General] Just One More  - 🪙 10000",
         "[General] TheGiftedNut - Art Request  - 🪙 10000",
+        "[General] Redirect Waterboards  - 🪙 1000/day",
     ]
     assert embed.fields[0].value.startswith("Grants immunity")
     assert "------" not in (embed.description or "")
+
+
+def test_art_request_reminder_starts_with_the_cog_at_a_fixed_time() -> None:
+    bot = MagicMock()
+    with patch("nextcord.ext.tasks.Loop.start", MagicMock()) as loop_start:
+        cog = ShopCog(bot)
+    assert loop_start.call_count == 4
+    assert cog.daily_art_request_reminder.time == [ART_REQUEST_REMINDER_TIME]
+    assert ART_REQUEST_REMINDER_TIME.hour == 19
+    assert ART_REQUEST_REMINDER_TIME.tzinfo is timezone.utc
 
 
 @pytest.mark.asyncio

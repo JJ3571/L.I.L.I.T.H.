@@ -338,11 +338,13 @@ Enable, disable, list, or reload selected admin-only commands.
 
 ### Clan Shop
 
-The Clan Shop sells powerups and general items. Powerups (pardon, repel, name colors) are held and turned on later. General items (Just One More, art requests) happen at checkout.
+The Clan Shop sells powerups and general items. Powerups (pardon, repel, name colors) are held and turned on later. General items (Just One More, art requests, Redirect Waterboards) happen at checkout.
 
 #### `/shop purchase` / `/shop inventory` / `/shop active`
 
 Browse the shop, buy items, and manage powerups you own. The art-request artist also gets an Art Requests button on `/shop inventory`.
+
+**Redirect Waterboards** (1000 coins per day) lets you take every waterboard aimed at someone else, in exchange for terms you write. They get a DM to accept or deny. You are only charged if they accept, and the clock starts at that moment (24 hours times the number of days). While it runs, `/waterboard`, `/enhanced-waterboard`, `/waterboard-party`, and `/retaliate` on them become one normal waterboard of you instead. If you aren't in a voice channel, those wait until you join one, then the bot DMs you and runs them one at a time.
 
 ### Music and local audio
 

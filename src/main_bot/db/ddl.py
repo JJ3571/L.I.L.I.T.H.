@@ -424,6 +424,43 @@ async def _ddl_powerups(conn: asyncpg.Connection) -> None:
         )
         """
     )
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS "powerups".waterboard_redirects (
+            redirect_id BIGSERIAL PRIMARY KEY,
+            buyer_user_id BIGINT NOT NULL,
+            protected_user_id BIGINT NOT NULL,
+            terms TEXT NOT NULL,
+            days INTEGER NOT NULL,
+            cost INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at DOUBLE PRECISION NOT NULL,
+            accepted_at DOUBLE PRECISION,
+            ends_at DOUBLE PRECISION
+        )
+        """
+    )
+    await conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS waterboard_redirects_one_open
+        ON "powerups".waterboard_redirects (protected_user_id)
+        WHERE status IN ('pending', 'active')
+        """
+    )
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS "powerups".waterboard_redirect_queue (
+            queue_id BIGSERIAL PRIMARY KEY,
+            redirect_id BIGINT NOT NULL,
+            buyer_user_id BIGINT NOT NULL,
+            protected_user_id BIGINT NOT NULL,
+            attacker_user_id BIGINT NOT NULL,
+            allow_retaliate BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at DOUBLE PRECISION NOT NULL,
+            status TEXT NOT NULL DEFAULT 'queued'
+        )
+        """
+    )
 
 
 async def _ddl_request(conn: asyncpg.Connection) -> None:

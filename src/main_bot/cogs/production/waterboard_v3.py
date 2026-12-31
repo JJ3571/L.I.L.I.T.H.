@@ -3,6 +3,8 @@ What changed with v3: Rate-limit-friendly implementation using a prepopulated Wa
 - No channel creation/deletion - category is hidden/shown instead
 - /waterboard, /enhanced-waterboard, /waterboard-party use premade channels
 - /waterboard-party uses the first 2 water channels only: everyone → channel 1 → channel 2 → back to origin
+- Redirect Waterboards (Clan Shop): hits aimed at a covered person become one normal waterboard
+  of the buyer, queued until the buyer is in a dry voice channel
 """
 import nextcord
 from nextcord.ext import commands, tasks
@@ -46,6 +48,11 @@ RETALIATE_WINDOW_SECONDS = 60
 # How long the /retaliate quicktime stays open.
 # Repel Water uses REPEL_WATER_CHALLENGE_DURATION_SECONDS in shop.py.
 CHALLENGE_TIMEOUT_SECONDS = 8
+
+# Redirect Waterboards: how often queued hits are checked, and the pause between
+# back-to-back deliveries so the buyer lands home before the next one starts.
+REDIRECT_QUEUE_POLL_SECONDS = 30
+REDIRECT_DELIVERY_GAP_SECONDS = 5
 
 # Inclusive range for the two-step math challenge operands.
 CHALLENGE_TERM_MIN = 2
@@ -211,10 +218,15 @@ class WaterboardCog3(commands.Cog, CogLogMixin):
         self.retaliate_pending: dict[int, int] = {}
         # victim_id -> /retaliate interaction typed before they landed back home.
         self.queued_retaliates: dict[int, nextcord.Interaction] = {}
+        # Buyers whose queued Redirect Waterboards hits are being delivered right now.
+        self._redirect_deliveries: set[int] = set()
 
         self._tables_created = False
 
         self.cleanup_exempt_users.start()
+
+    def cog_unload(self):
+        self.deliver_redirected_waterboards.cancel()
 
     @staticmethod
     def s_print_static(text_to_print) -> str:
@@ -291,6 +303,190 @@ class WaterboardCog3(commands.Cog, CogLogMixin):
         if not asyncio.iscoroutinefunction(checker):
             return False
         return bool(await checker(user_id))
+
+    def _redirect_shop(self):
+        """ShopCog when it can answer Redirect Waterboards lookups."""
+        cog = self.bot.get_cog("ShopCog")
+        if cog is None or not asyncio.iscoroutinefunction(getattr(cog, "get_active_redirect", None)):
+            return None
+        return cog
+
+    async def active_redirect_for(self, user_id: int):
+        """The running Redirect Waterboards contract covering this person, if any."""
+        shop = self._redirect_shop()
+        if shop is None:
+            return None
+        return await shop.get_active_redirect(user_id)
+
+    def in_dry_voice(self, member) -> bool:
+        """In a voice channel that is not one of the water channels."""
+        channel = member.voice.channel if getattr(member, "voice", None) else None
+        if channel is None:
+            return False
+        category_id = get_settings().get_int("waterboard_category_id")
+        return not category_id or getattr(channel, "category_id", None) != category_id
+
+    def ready_for_redirected_water(self, member) -> bool:
+        return member.id not in self._redirect_deliveries and self.in_dry_voice(member)
+
+    async def _redirect_waterboard(
+        self,
+        interaction: nextcord.Interaction,
+        protected: nextcord.Member,
+        redirect,
+        *,
+        already_responded: bool,
+        free: bool = False,
+    ) -> None:
+        """Send a hit aimed at ``protected`` to the buyer as one normal waterboard.
+
+        The caller has already checked the protected person's pardon. Repel does not
+        run, and the buyer's pardon does not block it. ``free`` is for /retaliate.
+        """
+        send = interaction.followup.send if already_responded else interaction.response.send_message
+        config_embed = self._waterboard_config_embed()
+        if config_embed is not None:
+            await send(embed=config_embed, ephemeral=True)
+            return
+
+        shop = self._redirect_shop()
+        buyer_id = int(redirect["buyer_user_id"])
+        guild = interaction.guild
+        buyer = guild.get_member(buyer_id) if guild else None
+        buyer_mention = buyer.mention if buyer else f"<@{buyer_id}>"
+
+        if free:
+            await self.record_free_waterboard(buyer_id)
+            paid_line = ""
+        else:
+            cost, next_cost, err = await self._charge_waterboard(
+                interaction.user.id,
+                buyer or nextcord.Object(id=buyer_id),
+                check_exemption=False,
+            )
+            if err:
+                await send(embed=err, ephemeral=True)
+                return
+            paid_line = f"You paid {cost} coins. Next usage: {next_cost} coins.\n\n"
+
+        await shop.queue_redirected_waterboard(
+            redirect, interaction.user.id, allow_retaliate=not free
+        )
+        ready = buyer is not None and self.ready_for_redirected_water(buyer)
+        if ready:
+            where = "The water is on its way to them now."
+        else:
+            where = "They aren't free in a voice channel, so the water will wait for them."
+        self.cog_print(
+            f"Redirected a waterboard on {protected.id} from {interaction.user.id} to {buyer_id}."
+        )
+        await send(
+            embed=nextcord.Embed(
+                title="Waterboard Redirected",
+                description=(
+                    f"{buyer_mention} agreed to take {protected.mention}'s waterboards.\n\n"
+                    f"{paid_line}{where}"
+                ),
+                color=nextcord.Color.blue(),
+            ),
+            ephemeral=True,
+        )
+        if ready:
+            self.start_redirect_delivery(buyer_id)
+
+    def start_redirect_delivery(self, buyer_id: int) -> bool:
+        if buyer_id in self._redirect_deliveries:
+            return False
+        self._redirect_deliveries.add(buyer_id)
+        asyncio.create_task(self._deliver_redirected_waterboards(buyer_id))
+        return True
+
+    async def _send_reckoning_dm(self, buyer: nextcord.Member, count: int) -> None:
+        noun = "waterboard is" if count == 1 else "waterboards are"
+        try:
+            await buyer.send(
+                embed=nextcord.Embed(
+                    title="Your reckoning has caught up to you",
+                    description=(
+                        "You agreed to take someone else's waterboards. "
+                        f"{count} {noun} coming for you now."
+                    ),
+                    color=nextcord.Color.dark_blue(),
+                )
+            )
+        except (nextcord.Forbidden, nextcord.HTTPException) as e:
+            self.cog_print(f"Could not send reckoning DM to {buyer.id}: {e}")
+
+    async def _deliver_redirected_waterboards(self, buyer_id: int) -> None:
+        """Run this buyer's queued hits one at a time while they stay in a dry voice channel."""
+        try:
+            shop = self._redirect_shop()
+            guild = self.bot.get_guild(GUILD_ID)
+            if shop is None or guild is None:
+                return
+            warned = False
+            while True:
+                buyer = guild.get_member(buyer_id)
+                if buyer is None or not self.in_dry_voice(buyer):
+                    return
+                if self._waterboard_config_embed() is not None:
+                    return
+                if len(self.get_waterboard_channels(guild, count=10)) < 10:
+                    return
+                row = await shop.claim_next_queued_waterboard(buyer_id)
+                if row is None:
+                    return
+                if not warned:
+                    warned = True
+                    remaining = await shop.count_queued_waterboards(buyer_id)
+                    await self._send_reckoning_dm(buyer, remaining + 1)
+
+                attacker_id = int(row["attacker_user_id"])
+                attacker = guild.get_member(attacker_id)
+                public = (
+                    f"{buyer.mention} took <@{row['protected_user_id']}>'s waterboard "
+                    f"from <@{attacker_id}>."
+                )
+                dunked = False
+                try:
+                    dunked = await self.waterboard_user(
+                        None,
+                        buyer,
+                        guild=guild,
+                        caused_by=attacker or guild.me,
+                        grant_retaliate=bool(row["allow_retaliate"]) and attacker is not None,
+                        public_description=public,
+                    )
+                finally:
+                    await shop.finish_queued_waterboard(row["queue_id"], delivered=bool(dunked))
+                if not dunked:
+                    return
+                await asyncio.sleep(REDIRECT_DELIVERY_GAP_SECONDS)
+        except Exception as e:
+            self.cog_print(f"Redirected waterboard delivery failed for {buyer_id}: {self.s_print_static(str(e))}")
+        finally:
+            self._redirect_deliveries.discard(buyer_id)
+
+    @tasks.loop(seconds=REDIRECT_QUEUE_POLL_SECONDS)
+    async def deliver_redirected_waterboards(self):
+        try:
+            shop = self._redirect_shop()
+            guild = self.bot.get_guild(GUILD_ID)
+            if shop is None or guild is None:
+                return
+            for buyer_id in await shop.queued_redirect_buyers():
+                buyer = guild.get_member(buyer_id)
+                if buyer is not None and self.ready_for_redirected_water(buyer):
+                    self.start_redirect_delivery(buyer_id)
+        except Exception as e:
+            self.cog_print(f"Redirected waterboard queue check failed: {self.s_print_static(str(e))}")
+
+    @deliver_redirected_waterboards.before_loop
+    async def before_deliver_redirected_waterboards(self):
+        await self.bot.wait_until_ready()
+        shop = self._redirect_shop()
+        if shop is not None:
+            await shop.requeue_interrupted_waterboards()
 
     def grant_retaliate_token(self, victim_id: int, attacker_id: int) -> None:
         if victim_id == attacker_id:
@@ -738,24 +934,36 @@ class WaterboardCog3(commands.Cog, CogLogMixin):
         self, interaction, user, is_enhanced=False, cost_multiplier=1.0
     ):
         """Shared DB + economy logic for waterboard and enhanced-waterboard. Returns (cost, next_cost_msg, error_embed) or (cost, next_cost, None)."""
+        return await self._charge_waterboard(
+            interaction.user.id, user, cost_multiplier=cost_multiplier
+        )
+
+    async def _charge_waterboard(
+        self, attacker_id: int, user, *, cost_multiplier: float = 1.0, check_exemption: bool = True
+    ):
+        """Charge ``attacker_id`` for a waterboard on ``user`` and record it on ``user``'s stats.
+
+        ``check_exemption=False`` is for redirected hits, where a pardon on the buyer does not block.
+        """
         async with self.bot.pg_pool.acquire() as conn:
             async with conn.transaction():
-                row = await conn.fetchrow(
-                    f'SELECT exempt_until FROM "{_WB}".exempt_users WHERE user_id = $1',
-                    user.id,
-                )
-                exempt_result = (row["exempt_until"],) if row else None
-                if exempt_result and time.time() < exempt_result[0]:
-                    exempt_until = exempt_result[0]
-                    return (
-                        None,
-                        None,
-                        nextcord.Embed(
-                            title="Exempt User",
-                            description=f"{user.mention} is exempt from waterboarding until <t:{int(exempt_until)}:F>.",
-                            color=nextcord.Color.red(),
-                        ),
+                if check_exemption:
+                    row = await conn.fetchrow(
+                        f'SELECT exempt_until FROM "{_WB}".exempt_users WHERE user_id = $1',
+                        user.id,
                     )
+                    exempt_result = (row["exempt_until"],) if row else None
+                    if exempt_result and time.time() < exempt_result[0]:
+                        exempt_until = exempt_result[0]
+                        return (
+                            None,
+                            None,
+                            nextcord.Embed(
+                                title="Exempt User",
+                                description=f"{user.mention} is exempt from waterboarding until <t:{int(exempt_until)}:F>.",
+                                color=nextcord.Color.red(),
+                            ),
+                        )
 
                 current_time = time.time()
                 wb = await conn.fetchrow(
@@ -792,7 +1000,7 @@ class WaterboardCog3(commands.Cog, CogLogMixin):
                         ),
                     )
 
-                balance = await economy_cog.get_user_balance(interaction.user.id)
+                balance = await economy_cog.get_user_balance(attacker_id)
                 if balance < cost:
                     return (
                         None,
@@ -804,7 +1012,7 @@ class WaterboardCog3(commands.Cog, CogLogMixin):
                         ),
                     )
 
-                await economy_cog.deduct_user_balance(interaction.user.id, cost)
+                await economy_cog.deduct_user_balance(attacker_id, cost)
                 new_usage = current_usage + 1
                 next_cost = int(
                     self.waterboard_cost
@@ -839,6 +1047,11 @@ class WaterboardCog3(commands.Cog, CogLogMixin):
             await interaction.response.send_message(
                 embed=self._exemption_embed(user, exempt_until), ephemeral=True
             )
+            return
+
+        redirect = await self.active_redirect_for(user.id)
+        if redirect is not None:
+            await self._redirect_waterboard(interaction, user, redirect, already_responded=False)
             return
 
         if (
@@ -987,6 +1200,12 @@ class WaterboardCog3(commands.Cog, CogLogMixin):
             already_responded=already_responded,
         )
         if success:
+            redirect = await self.active_redirect_for(attacker.id)
+            if redirect is not None:
+                await self._redirect_waterboard(
+                    interaction, attacker, redirect, already_responded=True, free=True
+                )
+                return
             if not attacker.voice or not attacker.voice.channel:
                 await interaction.followup.send(
                     embed=nextcord.Embed(
@@ -1044,6 +1263,17 @@ class WaterboardCog3(commands.Cog, CogLogMixin):
         self, interaction: nextcord.Interaction, user: nextcord.Member
     ):
         self.cog_print(f"User {interaction.user.id} used enhanced-waterboard on {user.name}.")
+        redirect = await self.active_redirect_for(user.id)
+        if redirect is not None:
+            exempt_until = await self.get_active_exemption(user.id)
+            if exempt_until is not None:
+                await interaction.response.send_message(
+                    embed=self._exemption_embed(user, exempt_until), ephemeral=True
+                )
+                return
+            await self._redirect_waterboard(interaction, user, redirect, already_responded=False)
+            return
+
         cost, next_cost, err = await self._common_waterboard_purchase_flow(
             interaction, user, cost_multiplier=1.5
         )
@@ -1162,6 +1392,30 @@ class WaterboardCog3(commands.Cog, CogLogMixin):
                 else:
                     final_targets.append(u)
 
+        redirects = {}
+        for u in final_targets:
+            redirect = await self.active_redirect_for(u.id)
+            if redirect is not None:
+                redirects[u.id] = redirect
+        covered = [u for u in final_targets if u.id in redirects]
+        final_targets = [u for u in final_targets if u.id not in redirects]
+
+        if not final_targets and covered:
+            await interaction.response.send_message(
+                embed=nextcord.Embed(
+                    title="Waterboard Party Redirected",
+                    description=(
+                        "Everyone here has someone taking their waterboards. "
+                        "Each one goes to that person as a normal waterboard."
+                    ),
+                    color=nextcord.Color.purple(),
+                ),
+                ephemeral=True,
+            )
+            for u in covered:
+                await self._redirect_waterboard(interaction, u, redirects[u.id], already_responded=True)
+            return
+
         if not final_targets:
             await interaction.response.send_message(
                 embed=nextcord.Embed(
@@ -1206,10 +1460,13 @@ class WaterboardCog3(commands.Cog, CogLogMixin):
                     )
 
         exempt_msg = f"\nExempt: {', '.join(u.mention for u in exempt_users)}" if exempt_users else ""
+        covered_msg = (
+            f"\nRedirected: {', '.join(u.mention for u in covered)}" if covered else ""
+        )
         await interaction.response.send_message(
             embed=nextcord.Embed(
                 title="Waterboard Party Purchased",
-                description=f"Waterboard party for {final_cost} coins! Targets: {', '.join(u.mention for u in final_targets)}{exempt_msg}",
+                description=f"Waterboard party for {final_cost} coins! Targets: {', '.join(u.mention for u in final_targets)}{exempt_msg}{covered_msg}",
                 color=nextcord.Color.purple(),
             ),
             ephemeral=True,
@@ -1234,6 +1491,8 @@ class WaterboardCog3(commands.Cog, CogLogMixin):
                 interaction, final_targets, user_voice_channel
             )
         )
+        for u in covered:
+            await self._redirect_waterboard(interaction, u, redirects[u.id], already_responded=True)
 
     @nextcord.slash_command(
         name="waterboard-ranks",
@@ -1279,21 +1538,27 @@ class WaterboardCog3(commands.Cog, CogLogMixin):
     # ---------- Core waterboard logic ----------
     async def waterboard_user(
         self,
-        interaction: nextcord.Interaction,
+        interaction: nextcord.Interaction | None,
         user: nextcord.Member,
         *,
+        guild: nextcord.Guild | None = None,
         caused_by: nextcord.Member | None = None,
         grant_retaliate: bool = False,
         public_description: str | None = None,
         ephemeral_description: str | None = None,
-    ):
-        guild = interaction.guild
+    ) -> bool:
+        """Run one waterboard. True when the user was moved into the water at least once.
+
+        ``interaction`` is None for queued Redirect Waterboards hits; pass ``guild`` and ``caused_by``.
+        """
+        guild = guild or interaction.guild
         bot_spam = guild.get_channel(get_settings().get_int("bot_spam_id"))
         caused_by = caused_by or interaction.user
         original_channel_id = user.voice.channel.id if user.voice else None
         session_counted = False
         landed_home = False
         tracking_retaliate = False
+        dunked = False
 
         try:
             async with self.waterboard_sessions_lock:
@@ -1306,14 +1571,14 @@ class WaterboardCog3(commands.Cog, CogLogMixin):
                 self.cog_print(
                     f"Waterboard category has only {len(channels)} channels. Need 10. Run .create_water_channels"
                 )
-                return
+                return False
 
             await self.show_waterboard_category(guild)
             await asyncio.sleep(PHASE_DELAY_SECONDS)
 
             if not user.voice or not user.voice.channel:
                 self.cog_print(f"{self.s_print_static(user.name)} left voice before waterboard.")
-                return
+                return False
 
             if grant_retaliate:
                 self.retaliate_pending[user.id] = caused_by.id
@@ -1325,6 +1590,7 @@ class WaterboardCog3(commands.Cog, CogLogMixin):
                 success = await self.move_user_with_rate_limit(user, ch)
                 if not success:
                     break
+                dunked = True
                 await asyncio.sleep(1.0)
 
             await asyncio.sleep(PHASE_DELAY_SECONDS)
@@ -1357,11 +1623,13 @@ class WaterboardCog3(commands.Cog, CogLogMixin):
                 ephemeral = ephemeral_description or (
                     f"{user.mention} was waterboarded by {caused_by.mention}."
                 )
-                await interaction.followup.send(
-                    embed=nextcord.Embed(description=ephemeral, color=nextcord.Color.blue()),
-                    ephemeral=True,
-                )
-                if bot_spam:
+                if interaction is not None:
+                    await interaction.followup.send(
+                        embed=nextcord.Embed(description=ephemeral, color=nextcord.Color.blue()),
+                        ephemeral=True,
+                    )
+                # Queued redirect hits that never landed go back in line silently.
+                if bot_spam and (interaction is not None or dunked):
                     await bot_spam.send(
                         embed=nextcord.Embed(description=public, color=nextcord.Color.blue())
                     )
@@ -1373,6 +1641,8 @@ class WaterboardCog3(commands.Cog, CogLogMixin):
                     asyncio.create_task(self._run_queued_retaliate(queued_retaliate))
                 else:
                     asyncio.create_task(self._drop_queued_retaliate(queued_retaliate))
+
+        return dunked
 
     async def enhanced_waterboard_user(
         self, interaction: nextcord.Interaction, user: nextcord.Member
@@ -1561,4 +1831,5 @@ async def setup(bot):
         await cog.create_tables()
         cog._tables_created = True
     bot.add_cog(cog)
+    cog.deliver_redirected_waterboards.start()
     boot_print("WaterboardCog_v3 has been added.")

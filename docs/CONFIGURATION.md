@@ -114,11 +114,10 @@ See [MUSIC.md](MUSIC.md).
 ## Crafty Controller
 
 
-| Key               | Description         |
-| ----------------- | ------------------- |
-| `CRAFTY_BASE_URL` | Crafty API base URL |
-| `CRAFTY_USERNAME` | Crafty username     |
-| `CRAFTY_PASSWORD` | Crafty password     |
+| Key               | Description                                                                 |
+| ----------------- | --------------------------------------------------------------------------- |
+| `CRAFTY_BASE_URL` | Crafty origin, for example `https://crafty.example.com`. Do not append `/api/v2`. |
+| `CRAFTY_API_KEY`  | Crafty API key from **Profile → API Keys**. Sent as `Authorization: Bearer`. |
 
 
 ## External APIs

@@ -244,8 +244,7 @@ def is_development_environment() -> bool:
 IS_DEVELOPMENT = is_development_environment()
 
 CRAFTY_BASE_URL = _get_str("CRAFTY_BASE_URL", "")
-CRAFTY_USERNAME = _get_str("CRAFTY_USERNAME", "")
-CRAFTY_PASSWORD = _get_str("CRAFTY_PASSWORD", "")
+CRAFTY_API_KEY = _get_str("CRAFTY_API_KEY", "")
 
 if IS_DEVELOPMENT:
     print("[CONFIG] Development environment detected")

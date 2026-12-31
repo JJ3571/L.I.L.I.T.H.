@@ -766,11 +766,13 @@ class TestWaterboardSetup:
         self, waterboard_bot: MagicMock, pg_pool
     ) -> None:
         waterboard_bot.pg_pool = pg_pool
-        with patch.object(WaterboardCog3.cleanup_exempt_users, "start", MagicMock()):
+        # Loop.start copies onto the instance, so patch the class method used by that copy.
+        with patch("nextcord.ext.tasks.Loop.start", MagicMock()) as loop_start:
             await waterboard_mod.setup(waterboard_bot)
         waterboard_bot.add_cog.assert_called_once()
         added = waterboard_bot.add_cog.call_args[0][0]
         assert isinstance(added, WaterboardCog3)
+        assert loop_start.call_count == 2
 
 
 def _capture_created_tasks():
