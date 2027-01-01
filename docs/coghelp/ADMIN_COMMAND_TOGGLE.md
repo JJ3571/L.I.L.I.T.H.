@@ -48,9 +48,8 @@ Toggle keys match Python method names (`automation_config`, `automation_status`)
 Always available:
 
 - `/crafty servers`
-- `/crafty start`
+- `/crafty start` (starts a stopped server, or offers a restart when it is already running)
 - `/crafty stop`
-- `/crafty restart`
 - `/crafty status`
 - `/crafty backup`
 - `/crafty command` (admin only)

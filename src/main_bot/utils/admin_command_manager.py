@@ -58,7 +58,7 @@ class AdminCommandManager:
                 # Default configuration - start with admin commands disabled
                 self.enabled_commands = {
                     "CraftyController": {
-                        # Core subcommands (servers, start, stop, restart, status, backup) are always available
+                        # Core subcommands (servers, start, stop, status, backup) are always available
                         # Admin command (command) is always available but requires permissions
                         # Only automation subcommands are toggleable and start disabled
                     },

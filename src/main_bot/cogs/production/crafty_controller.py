@@ -30,6 +30,45 @@ def _normalize_minecraft_java_username(raw: str) -> Optional[str]:
     return s
 
 
+def format_crafty_server_address(stats: Any) -> str:
+    """Return the player join hostname from Crafty stats.
+
+    Crafty stores the public hostname in ``server_ip``. SRV records map each
+    hostname to its game port, so the displayed address omits the port.
+    """
+    server_info = stats.get("server_id") if isinstance(stats, dict) else None
+    raw = ""
+    if isinstance(server_info, dict):
+        raw = server_info.get("server_ip") or ""
+    address = str(raw).strip()
+    return address or "Unknown"
+
+
+def crafty_server_name(stats: Any, server_id: str) -> str:
+    """Return the Crafty display name for a server."""
+    server_info = stats.get("server_id") if isinstance(stats, dict) else None
+    if isinstance(server_info, dict):
+        name = str(server_info.get("server_name") or "").strip()
+        if name:
+            return name
+    return f"Server {server_id}"
+
+
+def crafty_player_count(stats: Any) -> int:
+    """Return the online player count from Crafty stats."""
+    if not isinstance(stats, dict):
+        return 0
+    try:
+        return max(0, int(stats.get("online") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def crafty_server_is_running(stats: Any) -> bool:
+    """True when Crafty reports the server process as running."""
+    return bool(isinstance(stats, dict) and stats.get("running"))
+
+
 # Discord select menus hold at most 25 options. Ephemeral interaction tokens last ~15 minutes.
 WHITELIST_SELECT_PAGE_SIZE = 25
 WHITELIST_PANEL_TIMEOUT = 900.0
@@ -115,6 +154,43 @@ def admin_only_check():
         return isinstance(interaction.user, nextcord.Member) and is_bot_admin(interaction.user)
     return predicate
 
+def build_restart_prompt_embed(server_name: str) -> nextcord.Embed:
+    """Ephemeral prompt shown when /crafty start is used on a running server."""
+    return nextcord.Embed(
+        title="Server is up",
+        description=(
+            f"**{server_name}**\n\n"
+            "Server is up. Are you trying to restart the server?"
+        ),
+        color=0xFF9900,
+    )
+
+
+def build_player_restart_embed(
+    server_name: str,
+    player_count: int,
+    *,
+    created_at=None,
+) -> nextcord.Embed:
+    """Confirm a restart that would disconnect online players."""
+    embed = nextcord.Embed(
+        title="⚠️ Server Has Active Players",
+        description=(
+            f"**{server_name}** currently has **{player_count}** "
+            f"player{'s' if player_count != 1 else ''} online.\n\n"
+            "Restarting now would disconnect them. Do you want to continue?"
+        ),
+        color=0xFF9900,
+        timestamp=created_at,
+    )
+    embed.add_field(
+        name="⏱️ Timeout",
+        value="This confirmation will expire in 60 seconds.",
+        inline=False,
+    )
+    return embed
+
+
 class RestartConfirmationView(nextcord.ui.View):
     """Confirmation view for restarting servers with active players"""
     
@@ -173,6 +249,93 @@ class RestartConfirmationView(nextcord.ui.View):
     
     async def on_timeout(self):
         # Disable all buttons when the view times out
+        for item in self.children:
+            item.disabled = True
+
+
+class StartRestartPromptView(nextcord.ui.View):
+    """Ask whether /crafty start should restart a server that is already running."""
+
+    def __init__(
+        self,
+        crafty_api,
+        server_id: str,
+        server_name: str,
+        player_count: int,
+    ):
+        super().__init__(timeout=60.0)
+        self.crafty_api = crafty_api
+        self.server_id = server_id
+        self.server_name = server_name
+        self.player_count = player_count
+
+    @nextcord.ui.button(label="Yes, restart", style=nextcord.ButtonStyle.danger)
+    async def confirm_restart(self, button: nextcord.ui.Button, interaction: nextcord.Interaction):
+        await interaction.response.defer()
+        stats = await self.crafty_api.get_server_stats(self.server_id)
+        player_count = crafty_player_count(stats) if stats else self.player_count
+        server_name = crafty_server_name(stats, self.server_id) if stats else self.server_name
+
+        if stats and not crafty_server_is_running(stats):
+            embed = nextcord.Embed(
+                title="Server is offline",
+                description=f"**{server_name}** is no longer running. Use `/crafty start` to start it.",
+                color=0xFF9900,
+                timestamp=interaction.created_at,
+            )
+            for item in self.children:
+                item.disabled = True
+            await interaction.edit_original_message(embed=embed, view=self)
+            self.stop()
+            return
+
+        if player_count > 0:
+            view = RestartConfirmationView(
+                self.crafty_api, self.server_id, server_name, player_count
+            )
+            await interaction.edit_original_message(
+                embed=build_player_restart_embed(
+                    server_name, player_count, created_at=interaction.created_at
+                ),
+                view=view,
+            )
+            self.stop()
+            return
+
+        success = await self.crafty_api.restart_server(self.server_id)
+        if success:
+            embed = nextcord.Embed(
+                title="🔄 Server Restarting",
+                description=f"**{server_name}** is now restarting...\n\nThis may take a few minutes.",
+                color=0x0099FF,
+                timestamp=interaction.created_at,
+            )
+        else:
+            embed = nextcord.Embed(
+                title="❌ Restart Failed",
+                description="Failed to restart server. Check Crafty Controller logs.",
+                color=0xFF0000,
+                timestamp=interaction.created_at,
+            )
+        for item in self.children:
+            item.disabled = True
+        await interaction.edit_original_message(embed=embed, view=self)
+        self.stop()
+
+    @nextcord.ui.button(label="Cancel", style=nextcord.ButtonStyle.secondary)
+    async def cancel_restart(self, button: nextcord.ui.Button, interaction: nextcord.Interaction):
+        embed = nextcord.Embed(
+            title="Restart cancelled",
+            description=f"**{self.server_name}** will continue running.",
+            color=0x00FF00,
+            timestamp=interaction.created_at,
+        )
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(embed=embed, view=self)
+        self.stop()
+
+    async def on_timeout(self):
         for item in self.children:
             item.disabled = True
 
@@ -598,15 +761,6 @@ class CraftyController(commands.Cog, CogLogMixin):
             
         return None
 
-    def _format_server_address(self, server_port: int) -> str:
-        """Format the server address based on port"""
-        if server_port == 25565:
-            # Vanilla server gets its own dedicated domain
-            return "vanilla.lif3gaming.gg"
-        else:
-            # All other servers use modded domain with port
-            return f"modded.lif3gaming.gg:{server_port}"
-    
     def _format_creation_date(self, created_str: str) -> str:
         """Format creation date for display"""
         try:
@@ -960,9 +1114,8 @@ class CraftyController(commands.Cog, CogLogMixin):
         
         # Add additional fields
         if stats.get("running"):
-            server_port = stats.get('server_id', {}).get('server_port', 25565)
-            server_address = self._format_server_address(server_port)
-            
+            server_address = format_crafty_server_address(stats)
+
             embed.add_field(
                 name="🌍 Connection Info",
                 value=f"**Server Address:**\n```{server_address}```",
@@ -1008,13 +1161,24 @@ class CraftyController(commands.Cog, CogLogMixin):
         
         # Check current status first
         stats = await self.crafty_api.get_server_stats(server_id)
-        if stats and stats.get("running"):
-            await interaction.followup.send("⚠️ Server is already running!", ephemeral=True)
+        if crafty_server_is_running(stats):
+            server_name = crafty_server_name(stats, server_id)
+            view = StartRestartPromptView(
+                self.crafty_api,
+                server_id,
+                server_name,
+                crafty_player_count(stats),
+            )
+            await interaction.followup.send(
+                embed=build_restart_prompt_embed(server_name),
+                view=view,
+                ephemeral=True,
+            )
             return
         
         success = await self.crafty_api.start_server(server_id)
         if success:
-            server_name = stats.get("server_id", {}).get("server_name", f"Server {server_id}") if stats else f"Server {server_id}"
+            server_name = crafty_server_name(stats, server_id)
             embed = nextcord.Embed(
                 title="🚀 Server Starting",
                 description=f"**{server_name}** is now starting up...\n\nIt may take a few minutes to fully start.",
@@ -1076,61 +1240,6 @@ class CraftyController(commands.Cog, CogLogMixin):
             await interaction.followup.send(embed=embed)
         else:
             await interaction.followup.send("❌ Failed to stop server. Check Crafty Controller logs.", ephemeral=True)
-    
-
-    
-    async def restart_server(
-        self,
-        interaction: nextcord.Interaction,
-        server: str
-    ):
-        """Restart a server"""
-        await interaction.response.defer()
-        
-        server_id = self._parse_server_choice(server)
-        if not server_id:
-            await interaction.followup.send("❌ Invalid server selection", ephemeral=True)
-            return
-        
-        # Check for active players before restarting
-        stats = await self.crafty_api.get_server_stats(server_id)
-        if stats and stats.get("online", 0) > 0:
-            player_count = stats.get("online", 0)
-            server_name = stats.get("server_id", {}).get("server_name", f"Server {server_id}")
-            
-            # Create confirmation embed and view
-            embed = nextcord.Embed(
-                title="⚠️ Server Has Active Players",
-                description=f"**{server_name}** currently has **{player_count}** player{'s' if player_count != 1 else ''} online.\n\n"
-                           f"Restarting now would disconnect them. Do you want to continue?",
-                color=0xff9900,
-                timestamp=interaction.created_at
-            )
-            embed.add_field(
-                name="⏱️ Timeout",
-                value="This confirmation will expire in 60 seconds.",
-                inline=False
-            )
-            
-            view = RestartConfirmationView(self.crafty_api, server_id, server_name, player_count)
-            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
-            return
-        
-        # No players online, proceed with restart immediately
-        success = await self.crafty_api.restart_server(server_id)
-        if success:
-            stats = await self.crafty_api.get_server_stats(server_id)
-            server_name = stats.get("server_id", {}).get("server_name", f"Server {server_id}") if stats else f"Server {server_id}"
-            
-            embed = nextcord.Embed(
-                title="🔄 Server Restarting",
-                description=f"**{server_name}** is now restarting...\n\nThis may take a few minutes.",
-                color=0x0099ff,
-                timestamp=interaction.created_at
-            )
-            await interaction.followup.send(embed=embed)
-        else:
-            await interaction.followup.send("❌ Failed to restart server. Check Crafty Controller logs.", ephemeral=True)
     
 
     
@@ -1329,13 +1438,16 @@ class CraftyController(commands.Cog, CogLogMixin):
         """List all available servers"""
         await self.list_servers(interaction)
     
-    @crafty_parent.subcommand(name="start", description="Start a Minecraft server")
+    @crafty_parent.subcommand(
+        name="start",
+        description="Start a Minecraft server, or restart it if it is already running",
+    )
     async def crafty_start_sub(
         self,
         interaction: nextcord.Interaction,
-        server: str = SlashOption(description="Select a server to start", autocomplete=True, required=True)
+        server: str = SlashOption(description="Select a server to start or restart", autocomplete=True, required=True)
     ):
-        """Start a server"""
+        """Start a server, or offer a restart when it is already running"""
         await self.start_server(interaction, server)
     
     @crafty_start_sub.on_autocomplete("server")
@@ -1354,20 +1466,6 @@ class CraftyController(commands.Cog, CogLogMixin):
         
     @crafty_stop_sub.on_autocomplete("server")
     async def crafty_stop_autocomplete(self, interaction: nextcord.Interaction, current: str):
-        choices = await self._get_server_choices(current)
-        await interaction.response.send_autocomplete(choices)
-        
-    @crafty_parent.subcommand(name="restart", description="Restart a Minecraft server")
-    async def crafty_restart_sub(
-        self,
-        interaction: nextcord.Interaction,
-        server: str = SlashOption(description="Select a server to restart", autocomplete=True, required=True)
-    ):
-        """Restart a server"""
-        await self.restart_server(interaction, server)
-        
-    @crafty_restart_sub.on_autocomplete("server")  
-    async def crafty_restart_autocomplete(self, interaction: nextcord.Interaction, current: str):
         choices = await self._get_server_choices(current)
         await interaction.response.send_autocomplete(choices)
         
