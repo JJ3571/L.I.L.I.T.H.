@@ -108,6 +108,7 @@ Admin command toggle docs:
 
 - [coghelp/ADMIN_COMMAND_TOGGLE.md](coghelp/ADMIN_COMMAND_TOGGLE.md) — operator overview
 - [coghelp/ADMIN_COMMAND_TOGGLE_GUIDE.md](coghelp/ADMIN_COMMAND_TOGGLE_GUIDE.md) — developer guide
+- [coghelp/CRAFTY_COG_SETUP.md](coghelp/CRAFTY_COG_SETUP.md) — Crafty address fields and `/crafty` commands
 - [coghelp/example_admin_cog.py](coghelp/example_admin_cog.py) — example snippet
 
 

@@ -119,6 +119,8 @@ See [MUSIC.md](MUSIC.md).
 | `CRAFTY_BASE_URL` | Crafty origin, for example `https://crafty.example.com`. Do not append `/api/v2`. |
 | `CRAFTY_API_KEY`  | Crafty API key from **Profile → API Keys**. Sent as `Authorization: Bearer`. |
 
+See [coghelp/CRAFTY_COG_SETUP.md](coghelp/CRAFTY_COG_SETUP.md) for Config tab **Server IP** setup and `/crafty` slash commands.
+
 
 ## External APIs
 

@@ -371,7 +371,7 @@ Env `MUSIC_FOLDER_1` … `MUSIC_FOLDER_25` register extra slash commands for fla
 
 #### Minecraft (`/crafty`)
 
-Crafty Controller integration: server list, start, stop, restart, status, backup, console, whitelist, and automation. Some commands may be gated by `/admin_toggle`.
+Crafty Controller integration: server list, start or restart, stop, status, backup, console, whitelist, and automation. Some commands may be gated by `/admin_toggle`. Setup notes are in [docs/coghelp/CRAFTY_COG_SETUP.md](docs/coghelp/CRAFTY_COG_SETUP.md).
 
 ### How coins work
 
